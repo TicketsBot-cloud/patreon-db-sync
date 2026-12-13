@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/TicketsBot/patreon-db-sync/internal/patreonproxy"
 	"github.com/TicketsBot/patreon-db-sync/internal/utils"
 	"github.com/TicketsBot/patreon-db-sync/pkg/model"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v4"
 	"go.uber.org/zap"
 )
 
@@ -103,16 +106,19 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
 		defer cancel()
 
-		tx.Rollback(ctx)
+		// Rollback after a successful Commit returns ErrTxClosed, which is expected
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			d.logger.Error("Failed to roll back transaction", zap.Error(err))
+		}
 	}()
 
-	d.logger.Debug("Fetching all active entitlements")
-	allUserSubs, err := d.listAllActiveEntitlementsByUser(ctx)
+	d.logger.Debug("Fetching all Patreon entitlements")
+	allUserSubs, err := d.listPatreonEntitlementsByUser(ctx)
 	if err != nil {
-		d.logger.Error("Failed to list all active entitlements by user", zap.Error(err))
+		d.logger.Error("Failed to list Patreon entitlements by user", zap.Error(err))
 		return err
 	}
-	d.logger.Debug("Fetched active entitlements", zap.Int("count", len(allUserSubs)))
+	d.logger.Debug("Fetched Patreon entitlements", zap.Int("user_count", len(allUserSubs)))
 
 	for userId, entitlements := range res.Entitlements {
 		if len(entitlements) == 0 {
@@ -121,7 +127,7 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 		}
 
 		topEntitlement := d.findTopEntitlement(entitlements)
-		if !topEntitlement.ExpiresAt.IsZero() && topEntitlement.ExpiresAt.Add(time.Hour * 24 * time.Duration(d.config.GracePeriodDays)).Before(time.Now()) {
+		if !topEntitlement.ExpiresAt.IsZero() && topEntitlement.ExpiresAt.Add(time.Hour*24*time.Duration(d.config.GracePeriodDays)).Before(time.Now()) {
 			d.logger.Debug("Received expired entitlement", zap.Uint64("user_id", userId), zap.Any("entitlement", topEntitlement))
 			continue
 		}
@@ -147,59 +153,67 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 			return err
 		}
 
-		userSubs, ok := allUserSubs[userId]
-		if !ok {
-			userSubs = make([]common.GuildEntitlementEntry, 0)
-		}
+		userSubsPatreon := allUserSubs[userId]
 
-		// Filter for source = patreon
-		var userSubsPatreon []common.GuildEntitlementEntry
-		for _, sub := range userSubs {
-			if sub.Source == common.EntitlementSourcePatreon {
-				userSubsPatreon = append(userSubsPatreon, sub)
-			}
-		}
-
-		// len should = 0 or = 1 due to unique constraint
+		// A multi-server patron has one Patreon entitlement per selected guild, so treat these as a set.
 		if len(userSubsPatreon) > 0 {
-			existingEntitlement := userSubsPatreon[0]
+			skuChanged := false
+			for _, sub := range userSubsPatreon {
+				if sub.SkuId != skuId {
+					skuChanged = true
+					break
+				}
+			}
 
-			d.logger.Debug("Found existing entitlement", zap.Uint64("user_id", userId), zap.Any("existing_entitlement", existingEntitlement), zap.Stringer("existing_sku_id", existingEntitlement.SkuId), zap.Stringer("new_sku_id", skuId))
+			d.logger.Debug("Found existing entitlements", zap.Uint64("user_id", userId), zap.Int("count", len(userSubsPatreon)), zap.Stringer("existing_sku_id", userSubsPatreon[0].SkuId), zap.Stringer("new_sku_id", skuId))
 
-			if existingEntitlement.SkuId != skuId {
-				d.logger.Info("Deleting and recreating entitlement due to differing SKU", zap.Uint64("user_id", userId), zap.Stringer("existing_sku_id", existingEntitlement.SkuId), zap.Stringer("new_sku_id", skuId))
-				if err := d.db.PatreonEntitlements.Delete(ctx, tx, existingEntitlement.Id); err != nil {
-					d.logger.Error("Failed to delete existing entitlement link", zap.Uint64("user_id", userId), zap.Error(err))
+			if skuChanged {
+				d.logger.Info("Deleting and recreating entitlement due to differing SKU", zap.Uint64("user_id", userId), zap.Stringer("existing_sku_id", userSubsPatreon[0].SkuId), zap.Stringer("new_sku_id", skuId), zap.Int("count", len(userSubsPatreon)))
+
+				existingGuilds, err := d.db.LegacyPremiumEntitlementGuilds.ListForUser(ctx, tx, userId)
+				if err != nil {
+					d.logger.Error("Failed to list existing guilds", zap.Uint64("user_id", userId), zap.Error(err))
 					return err
 				}
 
-				// Legacy entitlements are global, so don't need a guild mapping
-				if topEntitlement.IsLegacy {
-					if err := d.db.LegacyPremiumEntitlementGuilds.DeleteByEntitlement(ctx, tx, existingEntitlement.Id); err != nil {
-						d.logger.Error("Failed to remove legacy premium entitlement guilds", zap.Uint64("user_id", userId), zap.Stringer("existing_entitlement_id", existingEntitlement.Id), zap.Error(err))
+				// Mapping rows go first, as they hold a foreign key to entitlements. A mapping can point at an
+				// entitlement already past its grace period, which is absent from userSubsPatreon, so collect both.
+				staleIds := make(map[uuid.UUID]struct{}, len(userSubsPatreon)+len(existingGuilds))
+				for _, existingGuild := range existingGuilds {
+					if err := d.db.LegacyPremiumEntitlementGuilds.Delete(ctx, tx, userId, existingGuild.GuildId); err != nil {
+						d.logger.Error("Failed to remove legacy premium entitlement guild", zap.Uint64("user_id", userId), zap.Uint64("guild_id", existingGuild.GuildId), zap.Error(err))
 						return err
 					}
-				} else {
-					// Remove old mappings to old entitlement first
-					existingGuilds, err := d.db.LegacyPremiumEntitlementGuilds.ListForUser(ctx, tx, userId)
-					if err != nil {
-						d.logger.Error("Failed to list existing guilds", zap.Uint64("user_id", userId), zap.Error(err))
+					staleIds[existingGuild.EntitlementId] = struct{}{}
+				}
+
+				for _, sub := range userSubsPatreon {
+					staleIds[sub.Id] = struct{}{}
+				}
+
+				for id := range staleIds {
+					if err := d.db.PatreonEntitlements.Delete(ctx, tx, id); err != nil {
+						d.logger.Error("Failed to delete existing entitlement link", zap.Uint64("user_id", userId), zap.Stringer("entitlement_id", id), zap.Error(err))
 						return err
 					}
 
-					if err := d.db.LegacyPremiumEntitlementGuilds.DeleteByEntitlement(ctx, tx, existingEntitlement.Id); err != nil {
-						d.logger.Error("Failed to remove legacy premium entitlement guilds", zap.Uint64("user_id", userId), zap.Stringer("existing_entitlement_id", existingEntitlement.Id), zap.Error(err))
+					if err := d.db.Entitlements.DeleteById(ctx, tx, id); err != nil {
+						d.logger.Error("Failed to remove existing entitlement", zap.Uint64("user_id", userId), zap.Stringer("entitlement_id", id), zap.Error(err))
 						return err
 					}
+				}
 
-					// Transfer over guild mapping if necessary
+				// Legacy entitlements are global and recreated below, so only multi-server tiers carry guilds over
+				if !topEntitlement.IsLegacy {
 					newSkuMaxServers, hasLimit, err := d.db.MultiServerSkus.GetPermittedServerCount(ctx, tx, skuId)
 					if err != nil {
 						d.logger.Error("Failed to get permitted server count", zap.Uint64("user_id", userId), zap.Stringer("sku_id", skuId), zap.Error(err))
 						return err
 					}
 
-					if hasLimit {
+					if !hasLimit {
+						d.logger.Warn("New SKU has no server limit configured, dropping all guilds", zap.Uint64("user_id", userId), zap.Stringer("sku_id", skuId), zap.Int("guild_count", len(existingGuilds)))
+					} else {
 						if len(existingGuilds) > newSkuMaxServers {
 							existingGuilds = existingGuilds[:newSkuMaxServers]
 						}
@@ -218,17 +232,15 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 						}
 					}
 				}
-
-				if err := d.db.Entitlements.DeleteById(ctx, tx, existingEntitlement.Id); err != nil {
-					d.logger.Error("Failed to remove existing entitlement", zap.Uint64("user_id", userId), zap.Error(err))
-					return err
-				}
 			} else {
-				// SKU matches - subscription is active again
-				// If the entitlement was in grace period (has expires_at set), reset it to NULL
-				if existingEntitlement.ExpiresAt != nil {
-					d.logger.Info("Restoring entitlement from grace period", zap.Uint64("user_id", userId), zap.Stringer("entitlement_id", existingEntitlement.Id))
-					if err := d.db.Entitlements.SetExpiresAt(ctx, tx, existingEntitlement.Id, nil); err != nil {
+				// Grace period sets expires_at on every guild entitlement, so every one must be restored
+				for _, sub := range userSubsPatreon {
+					if sub.ExpiresAt == nil {
+						continue
+					}
+
+					d.logger.Info("Restoring entitlement from grace period", zap.Uint64("user_id", userId), zap.Stringer("entitlement_id", sub.Id))
+					if err := d.db.Entitlements.SetExpiresAt(ctx, tx, sub.Id, nil); err != nil {
 						d.logger.Error("Failed to reset expires_at", zap.Uint64("user_id", userId), zap.Error(err))
 						return err
 					}
@@ -407,21 +419,20 @@ func (d *Daemon) findTopEntitlement(entitlements []model.Entitlement) model.Enti
 	return top
 }
 
-func (d *Daemon) listAllActiveEntitlementsByUser(ctx context.Context) (map[uint64][]common.GuildEntitlementEntry, error) {
-	allEntitlements, err := d.db.Entitlements.ListAllUserSubscriptions(ctx, time.Hour*24*time.Duration(d.config.GracePeriodDays))
+// Includes rows past their grace period on purpose, as removals skip runs where the proxy data looks unhealthy.
+// Hiding them lets a stale row collide on patreon_entitlements UNIQUE(user_id) after a SKU change, or stay expired
+// after a same-SKU renewal.
+func (d *Daemon) listPatreonEntitlementsByUser(ctx context.Context) (map[uint64][]common.Entitlement, error) {
+	allEntitlements, err := d.db.Entitlements.ListFromSource(ctx, common.EntitlementSourcePatreon)
 	if err != nil {
 		return nil, err
 	}
 
-	entitlements := make(map[uint64][]common.GuildEntitlementEntry)
+	entitlements := make(map[uint64][]common.Entitlement)
 	for _, entitlement := range allEntitlements {
 		if entitlement.UserId == nil {
 			d.logger.Warn("Found entitlement with nil user ID", zap.Any("entitlement", entitlement))
 			continue
-		}
-
-		if _, ok := entitlements[*entitlement.UserId]; !ok {
-			entitlements[*entitlement.UserId] = make([]common.GuildEntitlementEntry, 0)
 		}
 
 		entitlements[*entitlement.UserId] = append(entitlements[*entitlement.UserId], entitlement)

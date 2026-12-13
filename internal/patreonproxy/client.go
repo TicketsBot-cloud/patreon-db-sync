@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/TicketsBot/patreon-db-sync/internal/config"
-	"github.com/TicketsBot/patreon-db-sync/internal/utils"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
+
+	"github.com/TicketsBot/patreon-db-sync/internal/config"
+	"github.com/TicketsBot/patreon-db-sync/internal/utils"
 )
 
 type Client struct {
@@ -43,7 +45,7 @@ func (c *Client) ListEntitlements(ctx context.Context, legacyOnly bool) (*ListEn
 		return nil, err
 	}
 
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 
 	if res.StatusCode > 299 {
 		return nil, fmt.Errorf("unexpected status code: %d", res.StatusCode)
@@ -60,6 +62,8 @@ func (c *Client) ListEntitlements(ctx context.Context, legacyOnly bool) (*ListEn
 func (c *Client) buildUrl(legacyOnly bool) *url.URL {
 	url := utils.Ptr(*c.config.PatreonProxy.RootUrl) // Clone URL
 	url.Path = "/all"
-	url.Query().Set("legacyOnly", fmt.Sprintf("%t", legacyOnly))
+	query := url.Query()
+	query.Set("legacy_only", strconv.FormatBool(legacyOnly))
+	url.RawQuery = query.Encode()
 	return url
 }
