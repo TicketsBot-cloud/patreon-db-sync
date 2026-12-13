@@ -112,13 +112,13 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 		}
 	}()
 
-	d.logger.Debug("Fetching all active entitlements")
-	allUserSubs, err := d.listAllEntitlementsByUser(ctx)
+	d.logger.Debug("Fetching all Patreon entitlements")
+	allUserSubs, err := d.listPatreonEntitlementsByUser(ctx)
 	if err != nil {
-		d.logger.Error("Failed to list all entitlements by user", zap.Error(err))
+		d.logger.Error("Failed to list Patreon entitlements by user", zap.Error(err))
 		return err
 	}
-	d.logger.Debug("Fetched active entitlements", zap.Int("count", len(allUserSubs)))
+	d.logger.Debug("Fetched Patreon entitlements", zap.Int("user_count", len(allUserSubs)))
 
 	for userId, entitlements := range res.Entitlements {
 		if len(entitlements) == 0 {
@@ -153,18 +153,7 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 			return err
 		}
 
-		userSubs, ok := allUserSubs[userId]
-		if !ok {
-			userSubs = make([]common.GuildEntitlementEntry, 0)
-		}
-
-		// Filter for source = patreon
-		var userSubsPatreon []common.GuildEntitlementEntry
-		for _, sub := range userSubs {
-			if sub.Source == common.EntitlementSourcePatreon {
-				userSubsPatreon = append(userSubsPatreon, sub)
-			}
-		}
+		userSubsPatreon := allUserSubs[userId]
 
 		// A multi-server patron has one Patreon entitlement per selected guild, so treat these as a set.
 		if len(userSubsPatreon) > 0 {
@@ -430,26 +419,20 @@ func (d *Daemon) findTopEntitlement(entitlements []model.Entitlement) model.Enti
 	return top
 }
 
-// Includes entitlements past their grace period that removals have not deleted yet (removals are skipped while
-// the proxy data looks unhealthy). Leaving them out lets a stale row survive a SKU change and collide on
-// patreon_entitlements UNIQUE(user_id), or stay expired after the patron renews on the same SKU.
-const allEntitlementsWindow = time.Hour * 24 * 365 * 100
-
-func (d *Daemon) listAllEntitlementsByUser(ctx context.Context) (map[uint64][]common.GuildEntitlementEntry, error) {
-	allEntitlements, err := d.db.Entitlements.ListAllUserSubscriptions(ctx, allEntitlementsWindow)
+// Includes rows past their grace period on purpose, as removals skip runs where the proxy data looks unhealthy.
+// Hiding them lets a stale row collide on patreon_entitlements UNIQUE(user_id) after a SKU change, or stay expired
+// after a same-SKU renewal.
+func (d *Daemon) listPatreonEntitlementsByUser(ctx context.Context) (map[uint64][]common.Entitlement, error) {
+	allEntitlements, err := d.db.Entitlements.ListFromSource(ctx, common.EntitlementSourcePatreon)
 	if err != nil {
 		return nil, err
 	}
 
-	entitlements := make(map[uint64][]common.GuildEntitlementEntry)
+	entitlements := make(map[uint64][]common.Entitlement)
 	for _, entitlement := range allEntitlements {
 		if entitlement.UserId == nil {
 			d.logger.Warn("Found entitlement with nil user ID", zap.Any("entitlement", entitlement))
 			continue
-		}
-
-		if _, ok := entitlements[*entitlement.UserId]; !ok {
-			entitlements[*entitlement.UserId] = make([]common.GuildEntitlementEntry, 0)
 		}
 
 		entitlements[*entitlement.UserId] = append(entitlements[*entitlement.UserId], entitlement)
